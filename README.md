@@ -51,7 +51,9 @@ sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf systemd-age-creds-${VERSION}-linux-${ARCH}.tar.gz
 sudo install -m 755 systemd-age-creds /usr/local/bin/systemd-age-creds
 sudo cp systemd/systemd-age-creds.socket /etc/systemd/system/
-sudo cp systemd/systemd-age-creds.service /etc/systemd/system/
+# The unit expects /usr/bin, so point it at /usr/local/bin
+sed 's|^ExecStart=/usr/bin/|ExecStart=/usr/local/bin/|' systemd/systemd-age-creds.service \
+  | sudo tee /etc/systemd/system/systemd-age-creds.service > /dev/null
 sudo systemctl daemon-reload
 
 # Enable and start the socket
