@@ -9,12 +9,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +46,7 @@ type options struct {
 	ListenFDs      int
 	ListenFDsStart int
 	ListenPID      int
+	RequireACL     bool
 	ShowVersion    bool
 }
 
@@ -58,19 +62,20 @@ func parseFlags(progname string, args []string, out io.Writer) (*options, error)
 		}
 	}
 
-	fs := flag.NewFlagSet(progname, flag.ContinueOnError)
-	fs.StringVar(&opts.AgeBin, "age-bin", defaultAgeBin, "path to age binary")
-	fs.BoolVar(&opts.Accept, "accept", false, "assume connection already accepted")
-	fs.DurationVar(&opts.AcceptTimeout, "accept-timeout", 10*time.Second, "credential load timeout")
-	fs.DurationVar(&opts.IdleTimeout, "idle-timeout", 0*time.Second, "sets the time before exiting when there are no connections")
-	fs.StringVar(&opts.Dir, "dir", AgeDir, "directory to store credentials in")
-	fs.BoolVar(&opts.CredCache, "cred-cache", false, "enable credential caching")
-	fs.StringVar(&opts.Identity, "identity", AgeIdentity, "age identity file")
-	fs.StringVar(&opts.ListenFDNames, "listen-fdnames", "", "intended LISTEN_FDNAMES")
-	fs.IntVar(&opts.ListenFDs, "listen-fds", 0, "intended number of LISTEN_FDS")
-	fs.IntVar(&opts.ListenFDsStart, "listen-fds-start", ListenFDsStart, "intended start of LISTEN_FDS")
-	fs.IntVar(&opts.ListenPID, "listen-pid", 0, "intended PID of listener")
-	fs.BoolVar(&opts.ShowVersion, "version", false, "print version and exit")
+	flags := flag.NewFlagSet(progname, flag.ContinueOnError)
+	flags.StringVar(&opts.AgeBin, "age-bin", defaultAgeBin, "path to age binary")
+	flags.BoolVar(&opts.Accept, "accept", false, "assume connection already accepted")
+	flags.DurationVar(&opts.AcceptTimeout, "accept-timeout", 10*time.Second, "credential load timeout")
+	flags.DurationVar(&opts.IdleTimeout, "idle-timeout", 0*time.Second, "sets the time before exiting when there are no connections")
+	flags.StringVar(&opts.Dir, "dir", AgeDir, "directory to store credentials in")
+	flags.BoolVar(&opts.CredCache, "cred-cache", false, "enable credential caching")
+	flags.StringVar(&opts.Identity, "identity", AgeIdentity, "age identity file")
+	flags.StringVar(&opts.ListenFDNames, "listen-fdnames", "", "intended LISTEN_FDNAMES")
+	flags.IntVar(&opts.ListenFDs, "listen-fds", 0, "intended number of LISTEN_FDS")
+	flags.IntVar(&opts.ListenFDsStart, "listen-fds-start", ListenFDsStart, "intended start of LISTEN_FDS")
+	flags.IntVar(&opts.ListenPID, "listen-pid", 0, "intended PID of listener")
+	flags.BoolVar(&opts.RequireACL, "require-acl", false, "deny credentials that have no ACL file")
+	flags.BoolVar(&opts.ShowVersion, "version", false, "print version and exit")
 
 	envFlags := map[string]string{
 		"AGE_BIN":          "age-bin",
@@ -83,12 +88,13 @@ func parseFlags(progname string, args []string, out io.Writer) (*options, error)
 		"LISTEN_FDS":       "listen-fds",
 		"LISTEN_FDNAMES":   "listen-fdnames",
 		"AGE_CRED_CACHE":   "cred-cache",
+		"AGE_REQUIRE_ACL":  "require-acl",
 	}
 
 	for envName, flagName := range envFlags {
 		if val, ok := os.LookupEnv(envName); ok {
-			if err := fs.Set(flagName, val); err != nil {
-				fs.Usage()
+			if err := flags.Set(flagName, val); err != nil {
+				flags.Usage()
 				return &opts, fmt.Errorf("invalid value \"%s\" for flag -%s: %w", val, flagName, err)
 			}
 
@@ -98,9 +104,9 @@ func parseFlags(progname string, args []string, out io.Writer) (*options, error)
 		}
 	}
 
-	fs.SetOutput(out)
+	flags.SetOutput(out)
 
-	err := fs.Parse(args)
+	err := flags.Parse(args)
 	if err != nil {
 		return &opts, err
 	}
@@ -110,12 +116,12 @@ func parseFlags(progname string, args []string, out io.Writer) (*options, error)
 	}
 
 	if opts.Dir == "" {
-		fs.Usage()
+		flags.Usage()
 		return &opts, errors.New("missing credentials directory")
 	}
 
 	if opts.Identity == "" {
-		fs.Usage()
+		flags.Usage()
 		return &opts, errors.New("missing age identity file")
 	}
 
@@ -266,6 +272,15 @@ func handleConnection(ctx context.Context, conn *net.UnixConn, opts *options) er
 	filename := credID + ".age"
 	path := filepath.Join(opts.Dir, filename)
 
+	// Checked on every request, ahead of the cache, so ACL edits apply immediately
+	if err := checkACL(path, peercred, opts.RequireACL); err != nil {
+		uid := "unknown"
+		if peercred != nil {
+			uid = strconv.FormatUint(uint64(peercred.Uid), 10)
+		}
+		return fmt.Errorf("denied '%s' credential to %s (uid %s): %w", credID, unitName, uid, err)
+	}
+
 	var data []byte
 	if opts.CredCache {
 		if cached, ok := credentialCache.Load(path); ok {
@@ -295,6 +310,62 @@ func handleConnection(ctx context.Context, conn *net.UnixConn, opts *options) er
 	}
 
 	return nil
+}
+
+// checkACL reports whether cred may read the credential file at path, as
+// listed in path + ".acl". UID 0 gets no implicit access.
+func checkACL(path string, cred *syscall.Ucred, requireACL bool) error {
+	aclPath := path + ".acl"
+
+	data, err := os.ReadFile(aclPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		// A dangling symlink also reads as not existing, but must not allow access
+		if _, lerr := os.Lstat(aclPath); errors.Is(lerr, fs.ErrNotExist) {
+			if requireACL {
+				return fmt.Errorf("required ACL file %s does not exist", aclPath)
+			}
+			return nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read ACL: %w", err)
+	}
+
+	uids, err := parseACL(data)
+	if err != nil {
+		return fmt.Errorf("invalid ACL file %s: %w", aclPath, err)
+	}
+
+	if cred == nil {
+		return errors.New("peer credentials unavailable")
+	}
+
+	if !slices.Contains(uids, cred.Uid) {
+		return fmt.Errorf("uid not listed in %s", aclPath)
+	}
+
+	return nil
+}
+
+// parseACL reads one decimal UID per line, ignoring blank lines and # comments.
+func parseACL(data []byte) ([]uint32, error) {
+	var uids []uint32
+
+	for i, line := range strings.Split(string(data), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		uid, err := strconv.ParseUint(line, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: invalid UID %q", i+1, line)
+		}
+		uids = append(uids, uint32(uid))
+	}
+
+	return uids, nil
 }
 
 func ageDecrypt(ctx context.Context, opts *options, path string) ([]byte, error) {
