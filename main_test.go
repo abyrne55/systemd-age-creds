@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -103,12 +105,17 @@ func TestStartAccept(t *testing.T) {
 		}
 	}()
 
+	result := make(chan error, 1)
 	go func() {
 		_, err := readCred("foo", sname)
-		if err != nil {
+		result <- err
+	}()
+	// Cleanup runs after the deferred closes, which give the client its EOF
+	t.Cleanup(func() {
+		if err := <-result; err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 
 	err = ln.SetDeadline(time.Now().Add(1 * time.Second))
 	if err != nil {
@@ -170,12 +177,17 @@ func TestStartAcceptWrongIdentity(t *testing.T) {
 		}
 	}()
 
+	result := make(chan error, 1)
 	go func() {
 		_, err := readCred("foo", sname)
-		if err == nil {
-			t.Errorf("expected readCred to fail, but was ok")
-		}
+		result <- err
 	}()
+	t.Cleanup(func() {
+		// Any other error means the client never reached the server
+		if err := <-result; !errors.Is(err, errEmptyCred) {
+			t.Errorf("readCred err = %v; want %v", err, errEmptyCred)
+		}
+	})
 
 	err = ln.SetDeadline(time.Now().Add(1 * time.Second))
 	if err != nil {
@@ -539,8 +551,14 @@ func testOptions() (*options, error) {
 	return &opts, nil
 }
 
+var (
+	errEmptyCred = errors.New("read zero bytes")
+	clientSeq    atomic.Uint64
+)
+
 func readCred(credID string, socketPath string) (string, error) {
-	lname := "@f4b4692a71d9438e/unit/test.service/" + credID
+	// Abstract socket names are shared system-wide, so each client needs its own
+	lname := fmt.Sprintf("@%d-%d/unit/test.service/%s", os.Getpid(), clientSeq.Add(1), credID)
 	laddr := &net.UnixAddr{Name: lname, Net: "unix"}
 	raddr := &net.UnixAddr{Name: socketPath, Net: "unix"}
 
@@ -560,7 +578,7 @@ func readCred(credID string, socketPath string) (string, error) {
 	}
 
 	if len(buf) == 0 {
-		return "", fmt.Errorf("read zero bytes")
+		return "", errEmptyCred
 	}
 
 	return string(buf), nil
