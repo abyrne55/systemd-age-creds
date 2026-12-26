@@ -31,7 +31,7 @@ var (
 	AgeDir         = ""
 	AgeIdentity    = ""
 	ListenFDsStart = 3
-	Version        = "1.4.5"
+	Version        = "1.5.0"
 )
 
 type options struct {
