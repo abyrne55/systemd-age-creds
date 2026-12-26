@@ -18,9 +18,9 @@ Download and install the RPM package from the [latest release](https://github.co
 
 ```bash
 # Download the RPM
-VERSION=v1.4.0  # Replace with latest version
+VERSION=v1.5.0  # Replace with latest version
 ARCH=$(uname -m)  # x86_64 or aarch64
-curl -LO https://github.com/abyrne55/systemd-age-creds/releases/download/${VERSION}/systemd-age-creds-1.4.0-1.fc42.${ARCH}.rpm
+curl -LO https://github.com/abyrne55/systemd-age-creds/releases/download/${VERSION}/systemd-age-creds-${VERSION#v}-1.${ARCH}.rpm
 
 # Verify checksum
 curl -LO https://github.com/abyrne55/systemd-age-creds/releases/download/${VERSION}/SHA256SUMS
@@ -39,7 +39,7 @@ Download and install the binary from the [latest release](https://github.com/aby
 
 ```bash
 # Download the tarball
-VERSION=v1.4.0  # Replace with latest version
+VERSION=v1.5.0  # Replace with latest version
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 curl -LO https://github.com/abyrne55/systemd-age-creds/releases/download/${VERSION}/systemd-age-creds-${VERSION}-linux-${ARCH}.tar.gz
 
